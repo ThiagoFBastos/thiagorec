@@ -1,0 +1,445 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="robots" content="noindex">
+<meta name="referrer" content="no-referrer">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src https: data:; connect-src https://api.spotify.com https://accounts.spotify.com; base-uri 'none'; form-action 'none'">
+<title>Sugestões de músicas</title>
+<style>
+:root { color-scheme: light dark;
+  --fundo: light-dark(#f6f4f1, #16151a); --carta: light-dark(#fff, #211f27);
+  --texto: light-dark(#211d2b, #efedf4); --suave: light-dark(#645e70, #a8a2b5);
+  --linha: light-dark(#ddd8e2, #37333f); --cor: light-dark(#5b3cc4, #b9a3ff);
+  --sobre-cor: light-dark(#fff, #1b1430); --erro: light-dark(#a8201a, #ff9b93); }
+* { box-sizing: border-box; }
+[hidden] { display: none !important; }
+body { margin: 0; background: var(--fundo); color: var(--texto);
+  font: 16px/1.45 system-ui, sans-serif; }
+main { max-width: 680px; margin: 0 auto; padding: 24px 16px 64px; }
+header { display: flex; justify-content: space-between; align-items: center; gap: 12px; }
+h1 { font-size: 1.5rem; margin: 0; }
+p { margin: 12px 0; }
+button { font: inherit; font-weight: 600; min-height: 44px; padding: 0 18px;
+  border: 1px solid var(--cor); border-radius: 10px; background: none;
+  color: var(--cor); cursor: pointer; }
+button.principal { background: var(--cor); color: var(--sobre-cor); }
+button.discreto { border-color: transparent; padding: 0 6px; font-weight: 400; }
+button:disabled { opacity: .5; cursor: default; }
+:focus-visible { outline: 3px solid var(--cor); outline-offset: 2px; }
+.opcoes { display: flex; flex-wrap: wrap; gap: 8px 20px; margin: 20px 0 16px; }
+.opcoes label { display: flex; align-items: center; gap: 8px; min-height: 44px; }
+input[type=checkbox] { width: 22px; height: 22px; accent-color: var(--cor); }
+select { font: inherit; min-height: 44px; padding: 0 8px; border-radius: 8px;
+  border: 1px solid var(--linha); background: var(--carta); color: inherit; }
+.acoes { display: flex; flex-wrap: wrap; gap: 10px; }
+progress { width: 100%; height: 8px; accent-color: var(--cor); }
+#estado { color: var(--suave); min-height: 1.45em; overflow-wrap: anywhere; }
+#estado.erro { color: var(--erro); }
+ol { list-style: none; margin: 8px 0 0; padding: 0; }
+li + li { border-top: 1px solid var(--linha); }
+li a { display: flex; gap: 12px; align-items: center; padding: 10px 0;
+  color: inherit; text-decoration: none; }
+li a:hover .nome { text-decoration: underline; }
+li img, li .vazio { width: 56px; height: 56px; border-radius: 4px; flex: none;
+  background: var(--linha); object-fit: cover; }
+li div { min-width: 0; overflow-wrap: anywhere; }
+.nome { font-weight: 600; }
+.motivo { color: var(--suave); font-size: .875rem; }
+</style>
+</head>
+<body>
+<main>
+  <header>
+    <h1>Sugestões de músicas</h1>
+    <button id="sair" class="discreto" hidden>Sair</button>
+  </header>
+
+  <section id="deslogado" hidden>
+    <p>Sugere músicas a partir do que você ouve no Spotify.</p>
+    <button id="entrar" class="principal">Entrar com o Spotify</button>
+  </section>
+
+  <section id="logado" hidden>
+    <div class="opcoes">
+      <label><input type="checkbox" id="novos"> Só artistas novos</label>
+      <label>Quantidade
+        <select id="n"><option>15<option selected>30<option>50</select></label>
+    </div>
+    <div class="acoes">
+      <button id="gerar" class="principal">Gerar sugestões</button>
+      <button id="salvar" hidden>Salvar como playlist</button>
+    </div>
+  </section>
+
+  <p id="estado" role="status"></p>
+  <progress id="barra" max="1" value="0" aria-label="Progresso" hidden></progress>
+  <ol id="lista"></ol>
+</main>
+
+<script>
+"use strict";
+// Client ID do seu app em https://developer.spotify.com/dashboard
+// (não é segredo; com PKCE não existe client secret nesta página).
+const CLIENT_ID = "3536636997954cf1b42789b8e7604adb";
+
+const REDIRECT_URI = location.origin + location.pathname;
+const SCOPES = "user-top-read user-read-recently-played user-library-read playlist-modify-private";
+const API = "https://api.spotify.com/v1";
+const TOKEN_URL = "https://accounts.spotify.com/api/token";
+
+const PESO_PERIODO = { short_term: 1, medium_term: 0.7, long_term: 0.4 };
+const PESO_RECENTE = 0.3;
+const PESO_ARTISTA = 0.25;   // outra música de um artista seu
+const FAIXAS_POR_PLAYLIST = 100;
+const MAX_PLAYLISTS = 100;
+const MAX_ARTISTAS = 20;     // usados nas buscas
+const MAX_POR_ARTISTA = 2;   // no resultado
+const PARALELO = 3;
+
+const $ = id => document.getElementById(id);
+const dormir = ms => new Promise(r => setTimeout(r, ms));
+const somar = (mapa, k, v) => mapa.set(k, (mapa.get(k) ?? 0) + v);
+
+class Erro extends Error {
+  constructor(mensagem, status) { super(mensagem); this.status = status; }
+}
+
+// ---------------------------------------------------------- armazenamento
+const PREFIXO = "sugestoes:";
+const guardar = (k, v) => localStorage.setItem(PREFIXO + k, JSON.stringify(v));
+const apagar = k => localStorage.removeItem(PREFIXO + k);
+function ler(k) {
+  try { return JSON.parse(localStorage.getItem(PREFIXO + k)); }
+  catch { return null; }
+}
+
+// ------------------------------------------------------------------ HTTP
+async function requisitar(url, opcoes) {
+  let falha;
+  for (let t = 0; t < 5; t++) {
+    let espera = 2 ** t;
+    try {
+      const r = await fetch(url, opcoes);
+      if (r.status !== 429 && r.status < 500) return r;
+      falha = `HTTP ${r.status}`;
+      espera = Number(r.headers.get("Retry-After") ?? espera);
+    } catch { falha = "sem conexão"; }
+    if (espera > 60)
+      throw new Erro(`O Spotify limitou as requisições. Tente de novo em ${Math.ceil(espera / 60)} min.`);
+    if (t < 4) await dormir(espera * 1000);
+  }
+  throw new Erro(`Falha ao acessar o Spotify: ${falha}.`);
+}
+
+// ----------------------------------------------------------- login (PKCE)
+const base64url = bytes => btoa(String.fromCharCode(...bytes))
+  .replaceAll("+", "-").replaceAll("/", "_").replaceAll("=", "");
+const aleatorio = n => base64url(crypto.getRandomValues(new Uint8Array(n)));
+
+async function entrar() {
+  if (!CLIENT_ID)
+    throw new Erro(`Preencha CLIENT_ID no index.html e cadastre no painel do Spotify a Redirect URI: ${REDIRECT_URI}`);
+  const verificador = aleatorio(48), estado = aleatorio(16);
+  const hash = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(verificador));
+  guardar("login", { verificador, estado });
+  location.assign("https://accounts.spotify.com/authorize?" + new URLSearchParams({
+    client_id: CLIENT_ID, response_type: "code", redirect_uri: REDIRECT_URI,
+    scope: SCOPES, state: estado, code_challenge_method: "S256",
+    code_challenge: base64url(new Uint8Array(hash)) }));
+}
+
+async function pedirToken(dados, refreshAnterior) {
+  const r = await requisitar(TOKEN_URL, { method: "POST",
+    body: new URLSearchParams({ client_id: CLIENT_ID, ...dados }) });
+  if (!r.ok) {
+    apagar("token");
+    throw new Erro("O login expirou ou foi recusado. Entre de novo.", 401);
+  }
+  const t = await r.json();
+  guardar("token", { acesso: t.access_token,
+    refresh: t.refresh_token ?? refreshAnterior,
+    expira: Date.now() + (t.expires_in - 60) * 1000 });
+}
+
+async function concluirLogin() {
+  const q = new URLSearchParams(location.search);
+  if (!q.has("state")) return;
+  history.replaceState(null, "", REDIRECT_URI);
+  const login = ler("login");
+  apagar("login");
+  if (!login || q.get("state") !== login.estado)
+    throw new Erro("Login inválido. Tente entrar de novo.");
+  if (!q.has("code")) throw new Erro("Você não autorizou o acesso.");
+  await pedirToken({ grant_type: "authorization_code", code: q.get("code"),
+    redirect_uri: REDIRECT_URI, code_verifier: login.verificador });
+}
+
+let renovando = null;  // chamadas paralelas compartilham a mesma renovação
+async function tokenValido() {
+  const t = ler("token");
+  if (!t) throw new Erro("Entre de novo.", 401);
+  if (Date.now() < t.expira) return t.acesso;
+  renovando ??= pedirToken({ grant_type: "refresh_token", refresh_token: t.refresh }, t.refresh)
+    .finally(() => { renovando = null; });
+  await renovando;
+  return ler("token").acesso;
+}
+
+async function api(caminho, params = {}, corpo) {
+  const q = new URLSearchParams(params).toString();
+  const r = await requisitar(API + caminho + (q && "?" + q), {
+    method: corpo ? "POST" : "GET",
+    headers: { Authorization: `Bearer ${await tokenValido()}`,
+               ...(corpo && { "Content-Type": "application/json" }) },
+    body: corpo && JSON.stringify(corpo) });
+  if (r.ok) return r.json();
+  if (r.status === 401) { apagar("token"); throw new Erro("O login expirou. Entre de novo.", 401); }
+  if (r.status === 403)
+    throw new Erro("O Spotify negou o acesso. Confira se sua conta está liberada no painel do app e se o dono do app é Premium.", 403);
+  throw new Erro(`O Spotify respondeu com erro ${r.status}.`, r.status);
+}
+
+// ----------------------------------------------------------- normalização
+function normalizar(texto) {
+  const limpo = texto.toLowerCase().normalize("NFKD").replace(/\p{M}/gu, "");
+  return (limpo.match(/[\p{L}\p{N}_]+/gu) ?? []).join(" ") || texto;
+}
+const EXTRA = "feat|ft\\.|with |remaster|live|ao vivo|mono|stereo|radio edit|single version|deluxe|bonus";
+const RE_PARENTESES = new RegExp(`\\s*[(\\[][^)\\]]*\\b(?:${EXTRA})[^)\\]]*[)\\]]`, "gi");
+const RE_TRACO = new RegExp(`\\s+-\\s+[^-]*\\b(?:${EXTRA}).*$`, "i");
+const normalizarTitulo = t =>
+  normalizar(t.replace(RE_PARENTESES, "").replace(RE_TRACO, "") || t);
+const chave = (artista, titulo) => normalizar(artista) + "\n" + normalizarTitulo(titulo);
+const chavePrincipal = f => chave(f.artists[0].name, f.name);
+const chavesDaFaixa = f => f.artists.map(a => chave(a.name, f.name));
+
+// ----------------------------------------------------------- recomendação
+async function emParalelo(itens, tarefa) {
+  const saida = [];
+  let i = 0;
+  await Promise.all(Array.from({ length: PARALELO }, async () => {
+    while (i < itens.length) { const k = i++; saida[k] = await tarefa(itens[k]); }
+  }));
+  return saida;
+}
+
+async function coletarPerfil() {
+  const faixas = new Map(), artistas = new Map(), nomes = new Map(), conhecidas = new Set();
+  const registrar = (f, peso = 0) => {
+    if (!f?.artists?.length || !f.name) return;
+    chavesDaFaixa(f).forEach(k => conhecidas.add(k));
+    for (const a of f.artists) {
+      const k = normalizar(a.name);
+      if (!nomes.has(k)) nomes.set(k, a.name);
+      somar(artistas, k, peso);
+    }
+    if (peso) somar(faixas, chavePrincipal(f), peso);
+  };
+  for (const [periodo, peso] of Object.entries(PESO_PERIODO)) {
+    const r = await api("/me/top/tracks", { time_range: periodo, limit: 50 });
+    r.items.forEach((f, pos) => registrar(f, peso / (1 + pos / 10)));
+  }
+  (await api("/me/player/recently-played", { limit: 50 })).items
+    .forEach(i => registrar(i.track, PESO_RECENTE));
+  for (let offset = 0; ; offset += 50) {
+    const p = await api("/me/tracks", { limit: 50, offset });
+    p.items.forEach(i => registrar(i.track));
+    if (!p.next) break;
+    progresso(`Lendo suas curtidas: ${offset + 50} de ${p.total}`, 0);
+  }
+  return { faixas, artistas, nomes, conhecidas };
+}
+
+// Artistas principais sozinhos e em pares: os pares acham playlists que
+// misturam o seu gosto, e não só coletâneas de um artista.
+function montarConsultas({ artistas, nomes }) {
+  const top = [...artistas].filter(([, p]) => p > 0).sort((a, b) => b[1] - a[1])
+    .slice(0, MAX_ARTISTAS).map(([k]) => nomes.get(k));
+  return [...top, ...[1, 2].flatMap(d => top.slice(d).map((b, i) => `${top[i]} ${b}`))];
+}
+
+async function acharPlaylists(consultas) {
+  let feitas = 0;
+  const buscas = await emParalelo(consultas, async q => {
+    const r = await api("/search", { q, type: "playlist", limit: 10 });
+    progresso("Procurando playlists parecidas com o seu gosto", 0.3 * ++feitas / consultas.length);
+    return r.playlists.items;
+  });
+  const votos = new Map(), dono = new Map(), porDono = new Map();
+  for (const itens of buscas) itens.forEach((p, pos) => {
+    // A API não deixa ler as playlists editoriais do Spotify.
+    if (!p || p.owner?.id === "spotify") return;
+    somar(votos, p.id, 1 / (1 + pos / 10));
+    dono.set(p.id, p.owner?.id);
+  });
+  return [...votos].sort((a, b) => b[1] - a[1]).map(([id]) => id).filter(id => {
+    somar(porDono, dono.get(id), 1);
+    return porDono.get(dono.get(id)) <= 2;
+  }).slice(0, MAX_PLAYLISTS);
+}
+
+async function lerPlaylists(ids) {
+  let feitas = 0;
+  const listas = await emParalelo(ids, async id => {
+    const faixas = [];
+    try {
+      for (let offset = 0; offset < FAIXAS_POR_PLAYLIST; offset += 50) {
+        const p = await api(`/playlists/${encodeURIComponent(id)}/items`, { limit: 50, offset });
+        for (const i of p.items) {
+          // O campo se chamava "track" antes de virar "item".
+          const f = i?.item ?? i?.track;
+          if (f?.id && f.name && f.artists?.length && (f.type ?? "track") === "track") faixas.push(f);
+        }
+        if (!p.next) break;
+      }
+    } catch (e) {
+      if (e.status !== 403 && e.status !== 404) throw e;
+      return null;
+    } finally {
+      feitas++;
+      progresso(`Lendo playlists: ${feitas} de ${ids.length}`, 0.3 + 0.7 * feitas / ids.length);
+    }
+    return faixas;
+  });
+  const lidas = listas.filter(Boolean);
+  if (ids.length && !lidas.length)
+    throw new Erro("O Spotify negou a leitura de todas as playlists públicas encontradas. Confira o acesso do app no painel.");
+  return lidas;
+}
+
+// score(c) = soma, nas playlists p que contêm c, de afinidade(p)
+function pontuar(playlists, { faixas, artistas, conhecidas }, soNovos) {
+  const cand = new Map();
+  for (const lista of playlists) {
+    const unicas = new Map(lista.map(f => [chavePrincipal(f), f]));
+    const emComum = new Map();
+    for (const f of unicas.values()) for (const a of f.artists) {
+      const k = normalizar(a.name), peso = artistas.get(k) ?? 0;
+      if (peso > 0) emComum.set(k, peso);
+    }
+    if (emComum.size < 2) continue;  // em geral, coletânea de um artista
+    let soma = 0;
+    for (const k of unicas.keys()) soma += faixas.get(k) ?? 0;
+    for (const p of emComum.values()) soma += PESO_ARTISTA * p;
+    const afinidade = soma / Math.sqrt(unicas.size);
+    for (const [k, f] of unicas) {
+      if (chavesDaFaixa(f).some(c => conhecidas.has(c))) continue;
+      if (soNovos && f.artists.some(a => artistas.has(normalizar(a.name)))) continue;
+      if (!cand.has(k)) cand.set(k, { f, score: 0, motivos: new Map() });
+      const c = cand.get(k);
+      c.score += afinidade;
+      for (const [a, p] of emComum) somar(c.motivos, a, afinidade * p);
+    }
+  }
+  return [...cand.values()].sort((a, b) => b.score - a.score);
+}
+
+function selecionar(ranking, nomes, n) {
+  const porArtista = new Map();
+  return ranking.filter(({ f }) => {
+    const a = normalizar(f.artists[0].name);
+    somar(porArtista, a, 1);
+    return porArtista.get(a) <= MAX_POR_ARTISTA;
+  }).slice(0, n).map(({ f, motivos }) => ({
+    id: f.id, nome: f.name, artistas: f.artists.map(a => a.name).join(", "),
+    capa: f.album?.images?.at(-1)?.url,
+    motivo: [...motivos].sort((a, b) => b[1] - a[1]).slice(0, 3).map(([k]) => nomes.get(k)).join(", ")
+  }));
+}
+
+// ------------------------------------------------------------------ tela
+let analise = null, sugestoes = [], ocupado = false;
+
+function mensagem(texto, erro = false) {
+  $("estado").textContent = texto;
+  $("estado").classList.toggle("erro", erro);
+}
+function progresso(texto, valor) {
+  mensagem(texto);
+  $("barra").value = valor;
+}
+
+function mostrar() {
+  const logado = Boolean(ler("token"));
+  $("deslogado").hidden = logado;
+  $("logado").hidden = $("sair").hidden = !logado;
+  $("salvar").hidden = !sugestoes.length;
+  for (const id of ["entrar", "gerar", "salvar", "sair", "novos", "n"]) $(id).disabled = ocupado;
+  $("lista").replaceChildren(...(logado ? sugestoes : []).map(s => {
+    const criar = (tag, classe, texto = "") =>
+      Object.assign(document.createElement(tag), { className: classe, textContent: texto });
+    const li = criar("li"), a = criar("a"), corpo = criar("div");
+    a.href = `https://open.spotify.com/track/${encodeURIComponent(s.id)}`;
+    a.target = "_blank"; a.rel = "noopener";
+    const capa = criar(s.capa ? "img" : "span", s.capa ? "" : "vazio");
+    if (s.capa) Object.assign(capa, { src: s.capa, alt: "", loading: "lazy" });
+    corpo.append(criar("div", "nome", s.nome), criar("div", "", s.artistas),
+                 criar("div", "motivo", `Aparece junto de ${s.motivo}`));
+    a.append(capa, corpo); li.append(a);
+    return li;
+  }));
+}
+
+function atualizarLista() {
+  if (!analise) return;
+  sugestoes = selecionar(pontuar(analise.playlists, analise.perfil, $("novos").checked),
+                         analise.perfil.nomes, Number($("n").value));
+  guardar("ultimas", sugestoes);
+  mensagem(sugestoes.length ? "" : "Nenhuma sugestão encontrada com essas opções.");
+  mostrar();
+}
+
+async function gerar() {
+  $("barra").hidden = false;
+  // Tela apagada pausa a página no celular; nem todo navegador permite evitar.
+  const trava = await navigator.wakeLock?.request("screen").catch(() => null);
+  try {
+    progresso("Lendo seu histórico", 0);
+    const perfil = await coletarPerfil();
+    if (!perfil.faixas.size) throw new Erro("Sem histórico suficiente no Spotify.");
+    const ids = await acharPlaylists(montarConsultas(perfil));
+    analise = { perfil, playlists: await lerPlaylists(ids) };
+    atualizarLista();
+  } finally {
+    $("barra").hidden = true;
+    trava?.release();
+  }
+}
+
+async function salvar() {
+  mensagem("Criando playlist");
+  const p = await api("/me/playlists", {}, {
+    name: `Sugestões ${new Date().toLocaleDateString("pt-BR")}`, public: false });
+  await api(`/playlists/${p.id}/items`, {}, { uris: sugestoes.map(s => `spotify:track:${s.id}`) });
+  mensagem(`Playlist "${p.name}" criada no seu Spotify.`);
+}
+
+function sair() {
+  ["token", "ultimas", "login"].forEach(apagar);
+  analise = null; sugestoes = [];
+  mensagem("");
+}
+
+async function executar(acao) {
+  if (ocupado) return;
+  ocupado = true; mostrar();
+  try { await acao(); }
+  catch (e) {
+    if (!(e instanceof Erro)) console.error(e);
+    mensagem(e instanceof Erro ? e.message : `Erro inesperado: ${e.message}`, true);
+  }
+  finally { ocupado = false; mostrar(); }
+}
+
+$("entrar").onclick = () => executar(entrar);
+$("gerar").onclick = () => executar(gerar);
+$("salvar").onclick = () => executar(salvar);
+$("sair").onclick = () => executar(sair);
+$("novos").onchange = $("n").onchange = atualizarLista;
+sugestoes = ler("ultimas") ?? [];
+executar(concluirLogin);
+</script>
+</body>
+</html>
