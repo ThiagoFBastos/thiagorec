@@ -34,11 +34,21 @@ input[type=checkbox] { width: 22px; height: 22px; accent-color: var(--cor); }
 select { font: inherit; min-height: 44px; padding: 0 8px; border-radius: 8px;
   border: 1px solid var(--linha); background: var(--carta); color: inherit; }
 .acoes { display: flex; flex-wrap: wrap; gap: 10px; }
+.semente { margin-top: 28px; }
+.semente > label { display: block; font-weight: 600; margin-bottom: 8px; }
+input[type=search] { font: inherit; min-height: 44px; padding: 0 10px; border-radius: 8px;
+  border: 1px solid var(--linha); background: var(--carta); color: inherit;
+  flex: 1; min-width: 0; }
+#resultados button { display: flex; gap: 12px; align-items: center; width: 100%;
+  padding: 8px 0; border: 0; border-radius: 0; text-align: left;
+  color: inherit; font-weight: 400; }
+#resultados button:hover:not(:disabled) .nome { text-decoration: underline; }
 progress { width: 100%; height: 8px; accent-color: var(--cor); }
 #estado { color: var(--suave); min-height: 1.45em; overflow-wrap: anywhere; }
 #estado.erro { color: var(--erro); }
 ol { list-style: none; margin: 8px 0 0; padding: 0; }
 li + li { border-top: 1px solid var(--linha); }
+#resultados { margin-top: 4px; }
 li a { display: flex; gap: 12px; align-items: center; padding: 10px 0;
   color: inherit; text-decoration: none; }
 li a:hover .nome { text-decoration: underline; }
@@ -71,6 +81,15 @@ li div { min-width: 0; overflow-wrap: anywhere; }
       <button id="gerar" class="principal">Gerar sugestões</button>
       <button id="salvar" hidden>Salvar como playlist</button>
     </div>
+    <div class="semente">
+      <label for="busca">Ou a partir de uma música</label>
+      <div class="acoes">
+        <input type="search" id="busca" placeholder="Nome da música ou link do Spotify"
+               autocomplete="off" enterkeyhint="search">
+        <button id="buscar">Buscar</button>
+      </div>
+      <ol id="resultados"></ol>
+    </div>
   </section>
 
   <p id="estado" role="status"></p>
@@ -97,6 +116,10 @@ const MAX_PLAYLISTS = 100;
 const MAX_ARTISTAS = 20;     // usados nas buscas
 const MAX_POR_ARTISTA = 2;   // no resultado
 const PARALELO = 3;
+// Modo "a partir de uma música"
+const PESO_SO_ARTISTA = 0.3; // playlist com o artista, mas sem a música
+const PAGINAS_BUSCA = 3;     // páginas de 10 playlists por consulta
+const MIN_ARTISTAS_LISTA = 3;
 
 const $ = id => document.getElementById(id);
 const dormir = ms => new Promise(r => setTimeout(r, ms));
@@ -260,12 +283,14 @@ function montarConsultas({ artistas, nomes }) {
   return [...top, ...[1, 2].flatMap(d => top.slice(d).map((b, i) => `${top[i]} ${b}`))];
 }
 
-async function acharPlaylists(consultas) {
+// Cada consulta é um texto ou { q, offset }.
+async function acharPlaylists(consultas, texto = "Procurando playlists parecidas com o seu gosto") {
   let feitas = 0;
-  const buscas = await emParalelo(consultas, async q => {
-    const r = await api("/search", { q, type: "playlist", limit: 10 });
-    progresso("Procurando playlists parecidas com o seu gosto", 0.3 * ++feitas / consultas.length);
-    return r.playlists.items;
+  const buscas = await emParalelo(consultas, async c => {
+    const { q, offset = 0 } = typeof c === "string" ? { q: c } : c;
+    const r = await api("/search", { q, type: "playlist", limit: 10, offset });
+    progresso(texto, 0.3 * ++feitas / consultas.length);
+    return r.playlists?.items ?? [];
   });
   const votos = new Map(), dono = new Map(), porDono = new Map();
   for (const itens of buscas) itens.forEach((p, pos) => {
@@ -349,8 +374,70 @@ function selecionar(ranking, nomes, n) {
   }));
 }
 
+// ------------------------------------------------- a partir de uma música
+const tituloLimpo = f => f.name.replace(RE_PARENTESES, "").replace(RE_TRACO, "").trim() || f.name;
+const descrever = f => `${f.name} – ${f.artists.map(a => a.name).join(", ")}`;
+
+// A busca de playlists casa nome e descrição, então vale paginar.
+function consultasDaMusica(f) {
+  const titulo = tituloLimpo(f), [artista, ...outros] = f.artists.map(a => a.name);
+  const textos = [`${titulo} ${artista}`, titulo, artista, `${artista} radio`,
+                  `${artista} mix`, ...outros.slice(0, 2)];
+  return [...new Set(textos)].flatMap(q =>
+    Array.from({ length: PAGINAS_BUSCA }, (_, p) => ({ q, offset: 10 * p })));
+}
+
+// Mesmo formato de pontuar(): a música escolhida faz o papel do histórico.
+function pontuarMusica(playlists, semente, soNovos) {
+  const chavesSemente = new Set(chavesDaFaixa(semente));
+  const artistasSemente = new Set(semente.artists.map(a => normalizar(a.name)));
+  const ehSemente = f => chavesDaFaixa(f).some(c => chavesSemente.has(c));
+  const kSemente = chavePrincipal(semente);
+  const cand = new Map();
+  for (const lista of playlists) {
+    const unicas = new Map(lista.map(f => [chavePrincipal(f), f]));
+    const principais = new Set([...unicas.values()].map(f => normalizar(f.artists[0].name)));
+    if (principais.size < MIN_ARTISTAS_LISTA) continue;  // coletânea de um artista
+    const temFaixa = [...unicas.values()].some(ehSemente);
+    const presentes = new Set();
+    for (const f of unicas.values()) for (const a of f.artists) {
+      const k = normalizar(a.name);
+      if (artistasSemente.has(k)) presentes.add(k);
+    }
+    if (!temFaixa && !presentes.size) continue;
+    const afinidade = (temFaixa ? 1 : PESO_SO_ARTISTA) / Math.sqrt(unicas.size);
+    const motivos = temFaixa ? [kSemente] : [...presentes];
+    for (const [k, f] of unicas) {
+      if (ehSemente(f)) continue;
+      if (soNovos && f.artists.some(a => artistasSemente.has(normalizar(a.name)))) continue;
+      if (!cand.has(k)) cand.set(k, { f, score: 0, motivos: new Map() });
+      const c = cand.get(k);
+      c.score += afinidade;
+      for (const m of motivos) somar(c.motivos, m, afinidade);
+    }
+  }
+  // "Nome – Artista" já cita os artistas da música escolhida.
+  for (const c of cand.values())
+    if (c.motivos.has(kSemente)) c.motivos = new Map([[kSemente, 1]]);
+  return [...cand.values()].sort((a, b) => b.score - a.score);
+}
+
+function nomesDaMusica(f) {
+  const nomes = new Map(f.artists.map(a => [normalizar(a.name), a.name]));
+  nomes.set(chavePrincipal(f), descrever(f));
+  return nomes;
+}
+
 // ------------------------------------------------------------------ tela
-let analise = null, sugestoes = [], ocupado = false;
+let analise = null, sugestoes = [], resultados = [], ocupado = false;
+
+const criar = (tag, classe, texto = "") =>
+  Object.assign(document.createElement(tag), { className: classe, textContent: texto });
+const criarCapa = url => {
+  const capa = criar(url ? "img" : "span", url ? "" : "vazio");
+  if (url) Object.assign(capa, { src: url, alt: "", loading: "lazy" });
+  return capa;
+};
 
 function mensagem(texto, erro = false) {
   $("estado").textContent = texto;
@@ -366,59 +453,97 @@ function mostrar() {
   $("deslogado").hidden = logado;
   $("logado").hidden = $("sair").hidden = !logado;
   $("salvar").hidden = !sugestoes.length;
-  for (const id of ["entrar", "gerar", "salvar", "sair", "novos", "n"]) $(id).disabled = ocupado;
+  for (const id of ["entrar", "gerar", "salvar", "sair", "novos", "n", "busca", "buscar"])
+    $(id).disabled = ocupado;
+  $("resultados").replaceChildren(...(logado ? resultados : []).map(f => {
+    const li = criar("li"), b = criar("button"), corpo = criar("div");
+    b.disabled = ocupado;
+    b.onclick = () => executar(() => gerarDaMusica(f));
+    corpo.append(criar("div", "nome", f.name),
+                 criar("div", "", f.artists.map(a => a.name).join(", ")));
+    b.append(criarCapa(f.album?.images?.at(-1)?.url), corpo); li.append(b);
+    return li;
+  }));
   $("lista").replaceChildren(...(logado ? sugestoes : []).map(s => {
-    const criar = (tag, classe, texto = "") =>
-      Object.assign(document.createElement(tag), { className: classe, textContent: texto });
     const li = criar("li"), a = criar("a"), corpo = criar("div");
     a.href = `https://open.spotify.com/track/${encodeURIComponent(s.id)}`;
     a.target = "_blank"; a.rel = "noopener";
-    const capa = criar(s.capa ? "img" : "span", s.capa ? "" : "vazio");
-    if (s.capa) Object.assign(capa, { src: s.capa, alt: "", loading: "lazy" });
     corpo.append(criar("div", "nome", s.nome), criar("div", "", s.artistas),
                  criar("div", "motivo", `Aparece junto de ${s.motivo}`));
-    a.append(capa, corpo); li.append(a);
+    a.append(criarCapa(s.capa), corpo); li.append(a);
     return li;
   }));
 }
 
 function atualizarLista() {
   if (!analise) return;
-  sugestoes = selecionar(pontuar(analise.playlists, analise.perfil, $("novos").checked),
-                         analise.perfil.nomes, Number($("n").value));
+  const { semente, playlists, nomes } = analise, novos = $("novos").checked;
+  const ranking = semente ? pontuarMusica(playlists, semente, novos)
+                          : pontuar(playlists, analise.perfil, novos);
+  sugestoes = selecionar(ranking, nomes, Number($("n").value));
   guardar("ultimas", sugestoes);
-  mensagem(sugestoes.length ? "" : "Nenhuma sugestão encontrada com essas opções.");
+  mensagem(!sugestoes.length ? "Nenhuma sugestão encontrada com essas opções."
+           : semente ? `A partir de ${descrever(semente)}` : "");
   mostrar();
 }
 
-async function gerar() {
+// Barra de progresso e tela acesa enquanto a tarefa roda.
+async function comProgresso(tarefa) {
   $("barra").hidden = false;
   // Tela apagada pausa a página no celular; nem todo navegador permite evitar.
   const trava = await navigator.wakeLock?.request("screen").catch(() => null);
-  try {
-    progresso("Lendo seu histórico", 0);
-    const perfil = await coletarPerfil();
-    if (!perfil.faixas.size) throw new Erro("Sem histórico suficiente no Spotify.");
-    const ids = await acharPlaylists(montarConsultas(perfil));
-    analise = { perfil, playlists: await lerPlaylists(ids) };
-    atualizarLista();
-  } finally {
+  try { await tarefa(); }
+  finally {
     $("barra").hidden = true;
     trava?.release();
   }
 }
 
+const gerar = () => comProgresso(async () => {
+  progresso("Lendo seu histórico", 0);
+  const perfil = await coletarPerfil();
+  if (!perfil.faixas.size) throw new Erro("Sem histórico suficiente no Spotify.");
+  const ids = await acharPlaylists(montarConsultas(perfil));
+  analise = { perfil, nomes: perfil.nomes, playlists: await lerPlaylists(ids) };
+  atualizarLista();
+});
+
+const gerarDaMusica = semente => comProgresso(async () => {
+  resultados = [];
+  const texto = `Procurando playlists com ${descrever(semente)}`;
+  progresso(texto, 0);
+  const ids = await acharPlaylists(consultasDaMusica(semente), texto);
+  analise = { semente, nomes: nomesDaMusica(semente), playlists: await lerPlaylists(ids) };
+  atualizarLista();
+});
+
+const RE_LINK_FAIXA = /(?:open\.spotify\.com\/(?:intl-[\w-]+\/)?track\/|spotify:track:)([A-Za-z0-9]{22})/;
+
+async function buscarMusica() {
+  const texto = $("busca").value.trim();
+  if (!texto) { $("busca").focus(); return; }
+  mensagem("Buscando a música");
+  const id = texto.match(RE_LINK_FAIXA)?.[1];
+  resultados = id ? [await api(`/tracks/${id}`)]
+    : ((await api("/search", { q: texto, type: "track", limit: 5 })).tracks?.items ?? []);
+  resultados = resultados.filter(f => f?.id && f.name && f.artists?.length);
+  mensagem(resultados.length ? "Escolha a música:" : "Nenhuma música encontrada.");
+}
+
 async function salvar() {
   mensagem("Criando playlist");
+  const semente = analise?.semente;
   const p = await api("/me/playlists", {}, {
-    name: `Sugestões ${new Date().toLocaleDateString("pt-BR")}`, public: false });
+    name: semente ? `Sugestões a partir de ${semente.name}`
+                  : `Sugestões ${new Date().toLocaleDateString("pt-BR")}`, public: false });
   await api(`/playlists/${p.id}/items`, {}, { uris: sugestoes.map(s => `spotify:track:${s.id}`) });
   mensagem(`Playlist "${p.name}" criada no seu Spotify.`);
 }
 
 function sair() {
   ["token", "ultimas", "login"].forEach(apagar);
-  analise = null; sugestoes = [];
+  analise = null; sugestoes = []; resultados = [];
+  $("busca").value = "";
   mensagem("");
 }
 
@@ -437,6 +562,10 @@ $("entrar").onclick = () => executar(entrar);
 $("gerar").onclick = () => executar(gerar);
 $("salvar").onclick = () => executar(salvar);
 $("sair").onclick = () => executar(sair);
+$("buscar").onclick = () => executar(buscarMusica);
+$("busca").onkeydown = e => {
+  if (e.key === "Enter" && !e.isComposing) { e.preventDefault(); executar(buscarMusica); }
+};
 $("novos").onchange = $("n").onchange = atualizarLista;
 sugestoes = ler("ultimas") ?? [];
 executar(concluirLogin);
